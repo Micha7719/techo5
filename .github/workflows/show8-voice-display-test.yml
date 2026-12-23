@@ -1,0 +1,46 @@
+name: Show 8 voice display test
+
+on:
+  push:
+    branches:
+      - show8-voice-display-test
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff
+        with:
+          go-version: '1.27'
+          cache-dependency-path: echod/go.sum
+      - name: Test Show daemon
+        working-directory: echod
+        run: go test ./...
+      - name: Build temporary Show daemon
+        working-directory: echod
+        env:
+          GOOS: linux
+          GOARCH: arm
+          GOARM: '7'
+          CGO_ENABLED: '0'
+        run: |
+          pkg=github.com/HuskerMinion/techo5/echod/internal/layout
+          ldflags="-s -w -X '$pkg.Version=v0.0.0-dev' -X '$pkg.GitCommit=$(git rev-parse --short HEAD)' -X '$pkg.BuildDate=$(date -u +%Y-%m-%dT%H:%M:%SZ)'"
+          mkdir -p ../bin
+          go build -trimpath -ldflags "$ldflags" -o ../bin/echod-arm ./cmd/echod
+          cd ../bin
+          sha256sum echod-arm > SHA256SUMS
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: show8-test-binary
+          path: |
+            bin/echod-arm
+            bin/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 7
