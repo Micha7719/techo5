@@ -3,9 +3,7 @@ package main
 import (
  "bytes"
  "context"
- "crypto/md5"
  "encoding/binary"
- "encoding/hex"
  "encoding/json"
  "fmt"
  "image"
@@ -16,39 +14,13 @@ import (
  "net/http"
  "net/http/httptest"
  "strings"
+ "sync"
  "sync/atomic"
  "testing"
  "time"
 )
 
 func tinyJPEG()[]byte{im:=image.NewRGBA(image.Rect(0,0,20,20));im.Set(2,2,color.RGBA{255,0,0,255});var b bytes.Buffer;_ = jpeg.Encode(&b,im,nil);return b.Bytes()}
-func TestDigestCamera(t *testing.T){
- raw:=tinyJPEG()
- var received atomic.Int32
- server:=httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter,r *http.Request){
-  auth:=r.Header.Get("Authorization")
-  if auth==""{w.Header().Set("WWW-Authenticate",`Digest realm="Camera", nonce="abc", qop="auth", algorithm=MD5`);w.WriteHeader(401);return}
-  received.Add(1)
-  if !strings.HasPrefix(auth,"Digest "){t.Error("not digest");w.WriteHeader(403);return}
-  fields:=map[string]string{};for _,p:=range digestFields.FindAllStringSubmatch(auth[7:],-1){v:=p[2];if v==""{v=p[3]};fields[p[1]]=v}
-  h:=func(s string)string{b:=md5.Sum([]byte(s));return hex.EncodeToString(b[:])}
-  expected:=h(h("camera:Camera:testpass")+":abc:00000001:"+fields["cnonce"]+":auth:"+h("GET:"+r.URL.RequestURI()))
-  if fields["response"]!=expected{t.Error("invalid digest");w.WriteHeader(403);return}
-  w.Header().Set("Content-Type","image/jpeg");_,_=w.Write(raw)
- }))
- defer server.Close()
- im,e:=fetchCamera(context.Background(),camera{"Internal",server.URL+"/camera.jpg","camera","testpass",true});if e!=nil||im.Bounds().Dx()!=20||received.Load()!=1{t.Fatalf("digest camera failed: %v",e)}
-}
-func TestMJPEGAndRedirect(t *testing.T){
- raw:=tinyJPEG();server:=httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter,r *http.Request){
-  if r.URL.Path=="/redirect"{http.Redirect(w,r,"/camera",302);return}
-  w.Header().Set("Content-Type","multipart/x-mixed-replace; boundary=frame")
-  fmt.Fprint(w,"--frame\r\nContent-Type: image/jpeg\r\n\r\n");_,_=w.Write(raw);fmt.Fprint(w,"\r\n--frame--\r\n")
- }));defer server.Close()
- if _,e:=fetchCamera(context.Background(),camera{URL:server.URL+"/camera",Internal:true});e!=nil{t.Fatal(e)}
- if _,e:=fetchCamera(context.Background(),camera{URL:server.URL+"/redirect",Internal:true});e==nil{t.Fatal("redirect followed")}
- if _,e:=fetchCamera(context.Background(),camera{URL:server.URL+"/camera"});e==nil{t.Fatal("external camera accepted loopback")}
-}
 func TestVisionFormatsAndComparison(t *testing.T){
  for _,provider:=range []string{"openai","gemini","anthropic"}{t.Run(provider,func(t *testing.T){
   var called atomic.Int32
@@ -76,16 +48,33 @@ func TestVisionRedirectDenied(t *testing.T){
  if _,e:=v.analyze(context.Background(),"look",tinyJPEG());e==nil||target.Load()!=0{t.Fatal("vision redirect accepted")}
 }
 type record struct{op string;args any}
-type dummy struct{records []record}
-func (d *dummy)call(_ context.Context,op string,args any,_ any)error{d.records=append(d.records,record{op,args});return nil}
-func (d *dummy)count(op string)int{n:=0;for _,r:=range d.records{if r.op==op{n++}};return n}
-func (d *dummy)lastReply()object{for i:=len(d.records)-1;i>=0;i--{if d.records[i].op=="command.reply"{return d.records[i].args.(object)}};return nil}
+type dummy struct{
+ mu sync.Mutex
+ records []record
+ cams []camera
+ up string
+ stillErr error
+ openErr error
+ wrongStill bool
+}
+func (d *dummy)call(ctx context.Context,op string,args any,out any)error{
+ d.mu.Lock();defer d.mu.Unlock()
+ if ctx.Err()!=nil{return ctx.Err()}
+ d.records=append(d.records,record{op,args})
+ switch op{
+ case "camera.list":out.(*cameraList).Cameras=append([]camera(nil),d.cams...)
+ case "camera.open":if d.openErr!=nil{return d.openErr};d.up=args.(object)["camera"].(string)
+ case "camera.close":d.up=""
+ case "camera.still":if d.stillErr!=nil{return d.stillErr};if d.up==""{return &daemonError{op,"unavailable"}};id:=d.up;if d.wrongStill{id="wrong"};*out.(*cameraStill)=cameraStill{id,20,20,tinyJPEG()}
+ }
+ return nil
+}
+func (d *dummy)count(op string)int{d.mu.Lock();defer d.mu.Unlock();n:=0;for _,r:=range d.records{if r.op==op{n++}};return n}
+func (d *dummy)lastReply()object{d.mu.Lock();defer d.mu.Unlock();for i:=len(d.records)-1;i>=0;i--{if d.records[i].op=="command.reply"{return d.records[i].args.(object)}};return nil}
 func configuredApp(t *testing.T)(*app,*dummy,*atomic.Int32){
  ctx,cancel:=context.WithCancel(context.Background());t.Cleanup(cancel)
- d:=&dummy{};a:=newApp(ctx,d,"de")
- a.cfg=config{Cameras:[]camera{{"Interne Kamera","http://127.0.0.1:8181/camera.jpg","camera","pass",true},{"Drucker","http://192.168.1.2/image","","",false}},Vision:visionConfig{"openai","https://example.com/v1/chat/completions","test",""}}
- a.configOK=true;a.muteKnown=true
- a.fetch=func(_ context.Context,_ camera)(imageFrame,error){return func(_,_,_ int)([]byte,error){return tinyJPEG(),nil},nil}
+ d:=&dummy{cams:[]camera{{"cam-internal","Dieses Gerät"},{"cam-printer","Drucker"}}};a:=newApp(ctx,d,"de")
+ a.cfg.Vision=visionConfig{"openai","https://example.com/v1/chat/completions","test",""};a.muteKnown=true
  var calls atomic.Int32
  a.vision=func(_ context.Context,_ visionConfig,q string,im ...[]byte)(string,error){calls.Add(int32(len(im)));return "Bildbeobachtung: "+q,nil}
  return a,d,&calls
@@ -95,34 +84,73 @@ func answer(t *testing.T,a *app){t.Helper();select{case r:=<-a.answers:a.onAnswe
 func TestCameraLifecycle(t *testing.T){
  a,d,calls:=configuredApp(t)
  a.command(command{1,"open_camera",nil,"assistant"})
- if a.active==nil||d.count("screen.open")!=1||calls.Load()!=0{t.Fatal("preview not opened or image sent")}
- a.event(ev("screen.state",object{"on":"page","shown":true}))
- select{case r:=<-a.frames:a.showFrame(r);case <-time.After(time.Second):t.Fatal("no preview")}
- if calls.Load()!=0||d.count("image.put")!=1{t.Fatal("preview incorrectly analyzed")}
+ if a.active==nil||a.active.camera.ID!="cam-internal"||d.count("camera.open")!=1||calls.Load()!=0||d.count("camera.still")!=0||d.lastReply()["listen_seconds"]!=90{t.Fatal("native preview or follow-up failed")}
+ a.tick();a.event(ev("camera.state",cameraState{Open:true,Camera:"cam-internal"}))
+ if calls.Load()!=0||d.count("camera.still")!=0||d.count("image.put")!=0{t.Fatal("preview incorrectly analyzed or polled")}
  a.command(command{2,"inspect",object{"question":"Was ist das?"},"action"})
- if calls.Load()!=0||d.lastReply()["ok"]!=false{t.Fatal("non-assistant image request accepted")}
+ if calls.Load()!=0||d.count("camera.still")!=0||d.lastReply()["ok"]!=false{t.Fatal("non-assistant image request accepted")}
  a.command(command{3,"inspect",object{"question":"Was ist das?"},"assistant"});answer(t,a)
- if calls.Load()!=1||len(a.previous)==0||d.lastReply()["ok"]!=true{t.Fatal("inspection failed")}
+ if calls.Load()!=1||d.count("camera.still")!=1||len(a.previous)==0||d.lastReply()["ok"]!=true||d.lastReply()["listen_seconds"]!=90{t.Fatal("inspection failed")}
  a.command(command{4,"switch_camera",object{"camera":"Drucker"},"assistant"})
- if a.active.camera.Name!="Drucker"||calls.Load()!=1||len(a.previous)==0{t.Fatal("switch failed or forgot comparison")}
+ if a.active.camera.ID!="cam-printer"||calls.Load()!=1||len(a.previous)==0||d.count("camera.close")!=0||d.lastReply()["listen_seconds"]!=90{t.Fatal("switch failed or forgot comparison")}
+ a.event(ev("camera.state",cameraState{Camera:"cam-internal",Why:"replaced"}))
+ if a.active==nil{t.Fatal("old-camera event canceled new camera")}
  a.command(command{5,"compare",object{"question":"Vergleiche"},"assistant"});answer(t,a)
- if calls.Load()!=3{t.Fatal("comparison must send exactly two images")}
+ if calls.Load()!=3||d.count("camera.still")!=2{t.Fatal("comparison must send exactly two images with one fresh capture")}
  a.event(ev("device.state",object{"muted":true}))
- if a.active!=nil||a.previous!=nil||d.count("screen.close")==0{t.Fatal("mute did not close and forget")}
+ if a.active!=nil||a.previous!=nil||d.count("camera.close")==0{t.Fatal("mute did not close and forget")}
  a.command(command{6,"open_camera",nil,"assistant"})
  if a.active!=nil||d.lastReply()["ok"]!=false{t.Fatal("opened while muted")}
 }
 func TestCloseCancelsAnalysis(t *testing.T){
+ for _,why:=range []string{"closed","time","replaced","stopped","addon"}{t.Run(why,func(t *testing.T){
  a,d,_:=configuredApp(t);a.command(command{1,"open_camera",nil,"assistant"})
  started:=make(chan struct{});canceled:=make(chan struct{})
  a.vision=func(ctx context.Context,_ visionConfig,_ string,_ ...[]byte)(string,error){close(started);<-ctx.Done();close(canceled);return "late",ctx.Err()}
  a.command(command{2,"inspect",object{"question":"look"},"assistant"})
  select{case <-started:case <-time.After(time.Second):t.Fatal("not started")}
- a.event(ev("screen.state",object{"on":"page","shown":false}))
+ a.event(ev("camera.state",cameraState{Camera:"cam-internal",Why:why}))
  select{case <-canceled:case <-time.After(time.Second):t.Fatal("not canceled")}
- if a.active!=nil||a.previous!=nil||d.lastReply()["ok"]!=false{t.Fatal("screen close did not cancel")}
+ if a.active!=nil||a.previous!=nil||d.lastReply()["ok"]!=false||d.lastReply()["listen_seconds"]!=nil{t.Fatal("native close did not cancel")}
  a.onAnswer(analysisResult{id:1,text:"late",command:command{Call:2}})
- if d.lastReply()["ok"]!=false{t.Fatal("late result resurrected canceled conversation")}
+ a.event(ev("camera.state",cameraState{Open:true,Camera:"cam-internal"}))
+ if d.lastReply()["ok"]!=false||a.active!=nil{t.Fatal("late result or event resurrected canceled conversation")}
+ })}
+}
+func TestPermissionsAndAmbiguity(t *testing.T){
+ a,d,calls:=configuredApp(t);d.cams=nil
+ a.command(command{1,"open_camera",nil,"assistant"})
+ if a.active!=nil||d.count("camera.open")!=0||d.lastReply()["listen_seconds"]!=nil{t.Fatal("opened unapproved camera")}
+ d.cams=[]camera{{"cam-a","Garden"},{"cam-b","Front door"}}
+ a.command(command{2,"open_camera",nil,"assistant"})
+ if a.active!=nil||d.count("camera.open")!=0{t.Fatal("guessed ambiguous camera")}
+ a.command(command{3,"open_camera",object{"camera":"internal"},"assistant"})
+ if a.active!=nil||d.count("camera.open")!=0{t.Fatal("guessed internal camera")}
+ a.command(command{4,"open_camera",object{"camera":"Garden"},"assistant"})
+ d.openErr=&daemonError{"camera.open","denied"}
+ a.command(command{5,"switch_camera",object{"camera":"Front door"},"assistant"})
+ if a.active==nil||a.active.camera.ID!="cam-a"||d.lastReply()["ok"]!=false{t.Fatal("denied switch changed current session")}
+ d.wrongStill=true
+ a.command(command{6,"inspect",object{"question":"what?"},"assistant"});answer(t,a)
+ if calls.Load()!=0||d.lastReply()["ok"]!=false{t.Fatal("sent a still from another camera")}
+ a.command(command{7,"close_camera",nil,"assistant"})
+ if a.active!=nil||d.lastReply()["listen_seconds"]!=nil{t.Fatal("close requested listening")}
+}
+func TestListenAndExpiry(t *testing.T){
+ a,d,_:=configuredApp(t);a.cfg.Listen=45
+ a.command(command{1,"open_camera",nil,"action"})
+ if a.active==nil||d.lastReply()["listen_seconds"]!=nil{t.Fatal("non-assistant got longer listening")}
+ a.command(command{2,"list_cameras",nil,"assistant"})
+ if d.lastReply()["listen_seconds"]!=45{t.Fatal("setting ignored")}
+ a.active.expires=time.Now().Add(-time.Second);a.tick()
+ if a.active!=nil||d.count("camera.close")!=1{t.Fatal("expired view not closed")}
+}
+func TestSettingsChangeAndStoppedTurn(t *testing.T){
+ a,d,_:=configuredApp(t);a.command(command{1,"open_camera",nil,"assistant"})
+ a.event(ev("settings",object{"values":object{"listen_seconds":float64(60)}}))
+ if a.active!=nil||a.cfg.Listen!=60||d.count("camera.close")!=1{t.Fatal("settings did not end session")}
+ a.command(command{2,"open_camera",nil,"assistant"});a.event(ev("turn",object{"ended":"canceled","reason":"stopped"}))
+ if a.active!=nil||d.count("camera.close")!=2{t.Fatal("stopped voice turn did not end preview")}
 }
 func TestRPCFraming(t *testing.T){
  c,s:=net.Pipe();defer s.Close();d:=&daemon{conn:c,pending:map[uint64]chan message{},events:make(chan message,128),done:make(chan struct{})};defer d.close();go d.read()

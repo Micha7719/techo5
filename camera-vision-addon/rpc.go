@@ -14,6 +14,10 @@ import (
 
 // A single connection receives commands and events. Responses are demultiplexed
 // separately, so a command handler can call the daemon without blocking events.
+type daemonError struct { Op, Code string }
+func (e *daemonError) Error() string { return fmt.Sprintf("daemon %s: %s",e.Op,e.Code) }
+func hasCode(err error,code string)bool{var e *daemonError;return errors.As(err,&e)&&e.Code==code}
+
 type message struct {
  ID uint64 `json:"id"`
  OK bool `json:"ok"`
@@ -51,5 +55,5 @@ func (d *daemon) call(ctx context.Context,op string,args any,out any) error {
  b,e:=json.Marshal(map[string]any{"id":id,"op":op,"args":args});if e!=nil{return e};if len(b)>353624{return errors.New("request too large")}
  frame:=make([]byte,4+len(b));binary.BigEndian.PutUint32(frame,uint32(len(b)));copy(frame[4:],b)
  d.write.Lock();d.conn.SetWriteDeadline(time.Now().Add(2*time.Second));_,e=d.conn.Write(frame);d.write.Unlock();if e!=nil{d.close();return e}
- select {case <-ctx.Done():return ctx.Err();case <-d.done:return io.EOF;case m:=<-c:if !m.OK{return fmt.Errorf("daemon %s: %s",op,m.Error.Code)};if out!=nil{return json.Unmarshal(m.Result,out)};return nil}
+ select {case <-ctx.Done():return ctx.Err();case <-d.done:return io.EOF;case m:=<-c:if !m.OK{return &daemonError{op,m.Error.Code}};if out!=nil{return json.Unmarshal(m.Result,out)};return nil}
 }

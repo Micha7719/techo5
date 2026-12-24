@@ -17,10 +17,10 @@ def pin(name):
     data=(dist/name).read_bytes()
     if not data:raise ValueError(f"{name} empty")
     return {"url":args.base_url.rstrip("/")+"/"+name,"sha256":hashlib.sha256(data).hexdigest(),"size":len(data)}
-version={"version":manifest["version"],"min_techo5":{"show":"v1.6.73"},
- "requires":["api1","assistant1","screen1","page1","device1","voice1"],
+version={"version":manifest["version"],"min_techo5":{"show":"v1.6.87"},
+ "requires":["api1","assistant1","camera1","listen1","device1","voice1"],
  "api":manifest["api"],"capabilities":manifest["capabilities"],"commands":[c["name"] for c in manifest["commands"]],
  "assistant":manifest["assistant"],"binaries":{"arm":pin("camera-vision-arm"),"arm64":pin("camera-vision-arm64")},
  "manifest":pin("addon.json"),"ports":[],"root":False,"memory_mb":manifest["memory_mb"],"disk_mb":15}
-entry={"id":manifest["id"],"name":"Camera Vision","author":"Micha7719","summary":"Local camera preview and explicit, provider-independent AI image analysis.","repo":"https://github.com/Micha7719/techo5/tree/camera-vision-addon/camera-vision-addon","versions":[version]}
+entry={"id":manifest["id"],"name":"Camera Vision","author":"Micha7719","summary":"Native live camera viewer and voice follow-ups; sends stills only on explicit visual requests to the configured vision AI.","repo":"https://github.com/Micha7719/techo5/tree/camera-vision-addon/camera-vision-addon","versions":[version]}
 (dist/"entry.json").write_text(json.dumps(entry,indent=2,ensure_ascii=False)+"\n")
