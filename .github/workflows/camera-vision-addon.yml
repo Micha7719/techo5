@@ -1,0 +1,53 @@
+name: Camera Vision add-on validation
+on:
+  push:
+    branches: [camera-vision-addon]
+    paths:
+      - 'camera-vision-addon/**'
+      - '.github/workflows/camera-vision-addon.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.23.x'
+          cache: false
+      - name: Unit tests and cross-build
+        working-directory: camera-vision-addon
+        run: |
+          go test -race -v ./...
+          go vet ./...
+          mkdir -p dist
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm GOARM=7 go build -trimpath -ldflags="-s -w" -o dist/camera-vision-arm .
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o dist/camera-vision-arm64 .
+          go build -o /tmp/camera-vision .
+          python3 package.py --base-url http://192.168.1.10:8000 --dist dist
+      - uses: actions/checkout@v4
+        with:
+          repository: HuskerMinion/techo5
+          ref: 90ca6c04b17c0929716521575464a02aece90518
+          path: upstream
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: upstream/echod/go.mod
+          cache: false
+      - name: Validate manifest and entry with upstream
+        working-directory: upstream/echod
+        run: go run ./cmd/mkcatalog -entry ../../camera-vision-addon/dist/entry.json -manifest ../../camera-vision-addon/addon.json
+      - name: Exercise upstream fake daemon
+        working-directory: upstream/echod
+        run: |
+          go build -o /tmp/techo5-addon-fake ./cmd/techo5-addon-fake
+          python3 ../../camera-vision-addon/ci/smoke.py /tmp/techo5-addon-fake /tmp/camera-vision
+      - uses: actions/upload-artifact@v4
+        with:
+          name: camera-vision-addon-test-binaries
+          path: camera-vision-addon/dist/
