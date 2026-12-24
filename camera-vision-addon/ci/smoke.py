@@ -61,7 +61,7 @@ with tempfile.TemporaryDirectory() as tmp:
         send("camera close")
         wait("the camera view is closed: closed")
         send('assistant compare {"question":"Compare again"}')
-        line=wait("the assistant is answered:")
+        line=wait("assistant compare:")
         assert "previous" in line or "vorheriges" in line, line
         assert len(server.captures)==2
         send('assistant open_camera {"camera":"Front door"}')
