@@ -32,7 +32,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: HuskerMinion/techo5
-          ref: 90ca6c04b17c0929716521575464a02aece90518
+          ref: e132e5a74f8d6d9622e7bc257588242ab9d250c4
           path: upstream
           persist-credentials: false
       - uses: actions/setup-go@v5
