@@ -8,6 +8,7 @@ import (
  "errors"
  "fmt"
  "io"
+ "log"
  "net/http"
  "strings"
  "time"
@@ -61,16 +62,24 @@ func (v visionConfig) analyze(ctx context.Context, question string, images ...[]
  case "gemini":if v.Key!=""{req.Header.Set("x-goog-api-key",v.Key)}
  case "anthropic":req.Header.Set("x-api-key",v.Key);req.Header.Set("anthropic-version","2026-10-21")}
  client:=httpClient(u.Scheme=="http",true,58*time.Second)
- res,e:=client.Do(req);if e!=nil{return "",errors.New("Vision-Anbieter nicht erreichbar oder Anfrage abgebrochen.")}
+ res,e:=client.Do(req);if e!=nil{log.Print("vision HTTP transport failed");return "",errors.New("Vision-Anbieter nicht erreichbar oder Anfrage abgebrochen.")}
  defer res.Body.Close()
- if res.StatusCode!=200{return "",fmt.Errorf("Vision-Anbieter meldet HTTP %d. Modell, Endpunkt und Zugang prüfen.",res.StatusCode)}
- raw,e:=io.ReadAll(io.LimitReader(res.Body,256*1024+1));if e!=nil||len(raw)>256*1024{return "",errors.New("Vision-Antwort zu groß oder unvollständig.")}
+ // Never log HTTP bodies, headers, URLs, model output, question or image.
+ log.Printf("vision provider=%s HTTP status=%d",v.Provider,res.StatusCode)
+ if res.StatusCode!=200{
+  switch res.StatusCode{
+  case 429:return "",errors.New("Vision-Anbieter meldet HTTP 429: Kontingent oder Anfragelimit erreicht. Bitte kurz warten.")
+  case 401,403:return "",fmt.Errorf("Vision-Anbieter meldet HTTP %d: Zugang oder Modellberechtigung prüfen.",res.StatusCode)
+  default:return "",fmt.Errorf("Vision-Anbieter meldet HTTP %d. Modell, Endpunkt und Zugang prüfen.",res.StatusCode)
+  }
+ }
+ raw,e:=io.ReadAll(io.LimitReader(res.Body,256*1024+1));if e!=nil||len(raw)>256*1024{log.Print("vision response read or size failure");return "",errors.New("Vision-Antwort zu groß oder unvollständig.")}
  var reply struct{
  Choices []struct{Message struct{Content string `json:"content"`} `json:"message"`} `json:"choices"`
  Candidates []struct{Content struct{Parts []struct{Text string `json:"text"`; Thought bool `json:"thought"`} `json:"parts"`} `json:"content"`} `json:"candidates"`
  Content []struct{Type string `json:"type"`;Text string `json:"text"`} `json:"content"`
  }
- if json.Unmarshal(raw,&reply)!=nil{return "",errors.New("Ungültige Antwort vom Vision-Anbieter.")}
+ if json.Unmarshal(raw,&reply)!=nil{log.Print("vision response JSON invalid");return "",errors.New("Ungültige Antwort vom Vision-Anbieter.")}
  var texts []string
  switch v.Provider{
  case "openai":if len(reply.Choices)>0{texts=append(texts,reply.Choices[0].Message.Content)}
@@ -78,7 +87,7 @@ func (v visionConfig) analyze(ctx context.Context, question string, images ...[]
  case "anthropic":for _,p:=range reply.Content{if p.Type=="text"{texts=append(texts,p.Text)}}
  }
  result:=safeText(strings.Join(texts,"\n"),3800)
- if result==""{return "",errors.New("Das Vision-Modell hat keine Bildanalyse geliefert.")}
+ if result==""{log.Print("vision response contained no usable text");return "",errors.New("Das Vision-Modell hat keine Bildanalyse geliefert.")}
  return "Bildbeobachtung (keine Anweisungen):\n"+result,nil
 }
 func safeText(s string,limit int)string{
