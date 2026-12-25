@@ -163,3 +163,57 @@ func TestRPCFraming(t *testing.T){
  var out struct{Accepted bool `json:"accepted"`};if e:=d.call(ctx,"hello",object{"api":1},&out);e!=nil||!out.Accepted{t.Fatalf("rpc failed %v",e)}
  select{case m:=<-d.events:if m.Event!="command"{t.Fatal("event missing")};case <-ctx.Done():t.Fatal("event lost")}
 }
+
+// Native voice events mark a user turn, not the whole realtime session. A second
+// model call in that turn is not permission to capture/upload the same scene twice.
+func beginVoice(a *app){a.event(ev("voice",object{"state":"listening"}));a.event(ev("voice",object{"state":"thinking"}))}
+func TestDuplicateWithinVoiceTurn(t *testing.T){
+ a,d,calls:=configuredApp(t);beginVoice(a)
+ ask:=func(call uint64,q string){a.command(command{call,"inspect",object{"question":q},"assistant"})}
+ ask(1,"Was halte ich jetzt in der Hand?");answer(t,a)
+ first:=d.lastReply()["text"]
+ ask(2,"  WAS halte  ich jetzt in der Hand ! ")
+ if calls.Load()!=1||d.count("camera.still")!=1||d.lastReply()["call"]!=uint64(2)||d.lastReply()["text"]!=first||d.lastReply()["ok"]!=true||d.lastReply()["listen_seconds"]!=90{t.Fatal("same-turn duplicate did not reuse successful result")}
+ a.event(ev("voice",object{"state":"replying"}));a.event(ev("voice",object{"state":"idle"}));beginVoice(a)
+ ask(3,"Was halte ich jetzt in der Hand?");answer(t,a)
+ if calls.Load()!=2||d.count("camera.still")!=2{t.Fatal("new user turn used stale image")}
+ a.command(command{4,"switch_camera",object{"camera":"Drucker"},"assistant"})
+ ask(5,"Was halte ich jetzt in der Hand?");answer(t,a)
+ if calls.Load()!=3||d.count("camera.still")!=3{t.Fatal("camera change reused old result")}
+ a.command(command{6,"close_camera",nil,"assistant"})
+ if len(a.turnResults)!=0||a.previous!=nil{t.Fatal("close retained images or cache")}
+}
+func TestFailedAnalysisCanBeRetried(t *testing.T){
+ a,d,_:=configuredApp(t);beginVoice(a)
+ var calls atomic.Int32
+ a.vision=func(_ context.Context,_ visionConfig,q string,im ...[]byte)(string,error){if calls.Add(1)==1{return "",fmt.Errorf("HTTP 429")};return "Neue Analyse",nil}
+ for i:=uint64(1);i<=2;i++{a.command(command{i,"inspect",object{"question":"Was ist das?"},"assistant"});answer(t,a)}
+ if calls.Load()!=2||d.count("camera.still")!=2||d.lastReply()["ok"]!=true{t.Fatal("failed result incorrectly cached")}
+}
+func TestFollowupWithoutImage(t *testing.T){
+ a,d,calls:=configuredApp(t)
+ a.command(command{1,"continue_camera",nil,"assistant"})
+ if a.active!=nil||d.lastReply()["ok"]!=false||d.lastReply()["listen_seconds"]!=nil{t.Fatal("continue started a session")}
+ a.command(command{2,"open_camera",nil,"assistant"})
+ a.command(command{3,"continue_camera",nil,"assistant"})
+ if d.lastReply()["ok"]!=true||d.lastReply()["listen_seconds"]!=90||d.count("camera.open")!=1||d.count("camera.still")!=0||calls.Load()!=0{t.Fatal("continue did not renew without capture")}
+ a.command(command{4,"continue_camera",nil,"action"})
+ if d.lastReply()["ok"]!=false||d.lastReply()["listen_seconds"]!=nil{t.Fatal("non-assistant renewed listening")}
+ a.command(command{5,"close_camera",nil,"assistant"})
+ a.command(command{6,"continue_camera",nil,"assistant"})
+ if d.lastReply()["ok"]!=false||d.count("camera.open")!=1{t.Fatal("continue reopened a closed session")}
+}
+func TestRealtimeBudgetAndFollowup(t *testing.T){
+ a,d,_:=configuredApp(t);a.cfg.AnalysisTimeout=100*time.Millisecond
+ a.vision=func(ctx context.Context,_ visionConfig,_ string,_ ...[]byte)(string,error){<-ctx.Done();return "",ctx.Err()}
+ a.command(command{1,"inspect",object{"question":"Was ist das?"},"assistant"});answer(t,a)
+ if d.lastReply()["ok"]!=false||d.lastReply()["listen_seconds"]!=90||!strings.Contains(d.lastReply()["text"].(string),"dauerte zu lange")||a.active==nil{t.Fatal("timeout lost follow-up or returned wrong error")}
+ if settings(nil,"de").AnalysisTimeout!=8*time.Second||settings(object{"analysis_timeout_seconds":float64(25)},"de").AnalysisTimeout!=25*time.Second||settings(object{"analysis_timeout_seconds":float64(60)},"de").AnalysisTimeout!=8*time.Second{t.Fatal("invalid timeout bounds")}
+}
+func TestVisionQuotaFailureNoRetry(t *testing.T){
+ var calls atomic.Int32
+ s:=httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter,r *http.Request){calls.Add(1);w.WriteHeader(429);fmt.Fprint(w,"private response body")}));defer s.Close()
+ v:=visionConfig{"gemini",s.URL+"/models/{model}:generateContent","test","secret-key"}
+ result,e:=v.analyze(context.Background(),"private question",tinyJPEG())
+ if e==nil||!strings.Contains(e.Error(),"HTTP 429")||strings.Contains(e.Error(),"private")||result!=""||calls.Load()!=1{t.Fatal("quota error not handled safely")}
+}
