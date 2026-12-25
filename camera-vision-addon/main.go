@@ -34,7 +34,11 @@ type session struct{
  cancel context.CancelFunc
  expires time.Time
 }
-type analysisResult struct{ id uint64; text string; image []byte; err error; command command }
+// Cache only within a known voice turn, never between user questions.
+type analysisKey struct{ kind, camera, question string }
+type analysisResult struct{ id uint64; text string; image []byte; err error; command command; turn uint64; key analysisKey }
+const maxTurnResults=8
+func questionKey(q string)string{return strings.TrimRight(strings.Join(strings.Fields(strings.ToLower(q))," ")," ?!.")}
 type api interface{call(context.Context,string,any,any)error}
 type app struct{
  api api
@@ -47,6 +51,9 @@ type app struct{
  muteKnown bool
  previous []byte
  analyzing *command
+ voicePhase string
+ voiceTurn uint64
+ turnResults map[analysisKey]string
  answers chan analysisResult
  vision func(context.Context,visionConfig,string,...[]byte)(string,error)
 }
@@ -112,6 +119,7 @@ func (a *app) choose(name string)(camera,string){
  return camera{},a.tr("Welche Kamera meinst du? ","Which camera do you mean? ")+a.names(cams)
 }
 func (a *app) clear(keepPrevious bool){
+ a.turnResults=nil
  if a.active!=nil{a.active.cancel();a.active=nil}
  if a.analyzing!=nil{pending:=*a.analyzing;a.analyzing=nil;a.reply(pending,false,a.tr("Bildanalyse abgebrochen.","Image analysis canceled."),false)}
  if !keepPrevious{a.previous=nil}
@@ -166,15 +174,20 @@ func (a *app) command(c command){
   cam,msg:=a.choose(name);if msg!=""{a.reply(c,false,msg,a.active!=nil);return}
   if e:=a.start(cam);e!=nil{a.reply(c,false,e.Error(),a.active!=nil);return}
   a.reply(c,true,a.tr("Livebild geöffnet: ","Live camera opened: ")+cam.Name+a.tr(". Sag mir, was ich anschauen soll.",". Tell me what you would like me to look at."),true)
+ case "continue_camera":
+  // Only for an already active camera session. No image, no new view.
+  if c.From!="assistant"||a.active==nil||a.active.ctx.Err()!=nil||!a.muteKnown||a.muted{a.reply(c,false,a.tr("Keine aktive Kamerasitzung.","No active camera session."),false);return}
+  a.reply(c,true,a.tr("Kamerasitzung aktiv. Beantworte die Frage normal; keine neue Bildaufnahme nötig.","Camera session active. Answer normally; no new picture needed."),true)
  case "close_camera":
   if e:=a.stop();e!=nil{a.reply(c,false,a.tr("Sitzung beendet; bitte die Kameraansicht am Display schließen.","Session ended; please close the camera viewer on the display."),false);return}
   a.reply(c,true,a.tr("Kamera beendet.","Camera closed."),false)
  case "inspect","compare":
+  requestStarted:=time.Now()
   if c.From!="assistant"{a.reply(c,false,a.tr("Bildanalyse nur über die native Sprachassistenz.","Image analysis is only available through the native voice assistant."),false);return}
-  if a.analyzing!=nil{a.reply(c,false,a.tr("Eine Analyse läuft bereits.","An analysis is already running."),false);return}
   if e:=a.cfg.Vision.check();e!=nil{a.reply(c,false,e.Error(),a.active!=nil);return}
   question:=get(c.Args,"question");if question==""{a.reply(c,false,a.tr("Was soll ich am Bild untersuchen?","What should I inspect in the image?"),a.active!=nil);return}
   if c.Name=="compare"&&len(a.previous)==0{a.reply(c,false,a.tr("Es gibt noch kein vorheriges analysiertes Bild.","There is no previous analyzed image yet."),a.active!=nil);return}
+  if a.analyzing!=nil{a.reply(c,false,a.tr("Eine Analyse läuft bereits.","An analysis is already running."),a.active!=nil);return}
   name:=get(c.Args,"camera")
   if a.active==nil||name!=""{
    cam,msg:=a.choose(name);if msg!=""{a.reply(c,false,msg,a.active!=nil);return}
@@ -182,17 +195,34 @@ func (a *app) command(c command){
   }
   if a.active==nil||a.muted||!a.muteKnown||a.active.ctx.Err()!=nil{a.reply(c,false,a.tr("Keine aktive Kamera.","No active camera."),false);return}
   s,v,english:=a.active,a.cfg.Vision,a.cfg.English
+  key:=analysisKey{c.Name,s.camera.ID,questionKey(question)}
+  turn:=a.voiceTurn
+  if a.voicePhase=="idle"||a.voicePhase==""{turn=0}
+  if turn!=0{
+   if prior,ok:=a.turnResults[key];ok{
+    log.Print("vision duplicate within voice turn: reused successful result; no image captured or sent")
+    a.reply(c,true,prior,true);return
+   }
+  }
+  budget:=a.cfg.AnalysisTimeout-time.Since(requestStarted)
+  timeoutMessage:=a.tr("Bildanalyse dauerte zu lange. Bitte erneut fragen oder ein schnelleres Vision-Modell wählen.","Image analysis took too long. Ask again or choose a faster vision model.")
+  if budget<=0{a.reply(c,false,timeoutMessage,true);return}
   a.analyzing=&c
   var previous []byte;if c.Name=="compare"{previous=a.previous}
   go func(){
-   ctx,cancel:=context.WithTimeout(s.ctx,64*time.Second);defer cancel()
-   data,e:=a.capture(ctx,s,english);var result string
+   ctx,cancel:=context.WithTimeout(s.ctx,budget);defer cancel()
+   start:=time.Now();data,e:=a.capture(ctx,s,english);var result string
+   log.Printf("vision capture success=%t elapsed_ms=%d",e==nil,time.Since(start).Milliseconds())
    if e==nil&&ctx.Err()==nil{
     images:=[][]byte{data};if len(previous)>0{images=[][]byte{previous,data}}
-    result,e=a.vision(ctx,v,question,images...)
+    start=time.Now();result,e=a.vision(ctx,v,question,images...)
+    log.Printf("vision provider=%s success=%t elapsed_ms=%d",v.Provider,e==nil,time.Since(start).Milliseconds())
    }
-   if ctx.Err()!=nil{e=ctx.Err()}
-   select{case a.answers<-analysisResult{s.id,result,data,e,c}:case <-s.ctx.Done():}
+   if ctx.Err()==context.DeadlineExceeded{
+    log.Print("vision analysis deadline exceeded")
+    e=errors.New(timeoutMessage)
+   }else if ctx.Err()!=nil{e=ctx.Err()}
+   select{case a.answers<-analysisResult{s.id,result,data,e,c,turn,key}:case <-s.ctx.Done():}
   }()
  default:a.reply(c,false,"Unknown command.",false)
  }
@@ -202,6 +232,10 @@ func (a *app) onAnswer(r analysisResult){
  a.analyzing=nil
  if r.err!=nil{a.reply(r.command,false,r.err.Error(),true);return}
  a.previous=r.image
+ if r.turn!=0&&r.turn==a.voiceTurn&&a.voicePhase!="idle"&&a.voicePhase!=""{
+  if a.turnResults==nil{a.turnResults=make(map[analysisKey]string)}
+  if len(a.turnResults)<maxTurnResults{a.turnResults[r.key]=r.text}
+ }
  a.reply(r.command,true,r.text,true)
 }
 func (a *app) event(m message){
@@ -213,6 +247,13 @@ func (a *app) event(m message){
   // An open event is informational. It must never resurrect a closed session.
  case "device.state":
   var s struct{Muted *bool `json:"muted"`};if json.Unmarshal(m.Data,&s)==nil&&s.Muted!=nil{a.muteKnown=true;a.muted=*s.Muted;if a.muted&&a.active!=nil{_=a.stop()}}
+ case "voice":
+  var st struct{State string `json:"state"`}
+  if json.Unmarshal(m.Data,&st)==nil{
+   if st.State=="listening"&&a.voicePhase!="listening"{a.voiceTurn++;a.turnResults=nil}
+   if st.State=="idle"{a.turnResults=nil}
+   a.voicePhase=st.State
+  }
  case "turn":
   var t struct{Ended string `json:"ended"`};if json.Unmarshal(m.Data,&t)==nil&&(t.Ended=="canceled"||t.Ended=="error")&&a.active!=nil{_=a.stop()}
  case "settings":
