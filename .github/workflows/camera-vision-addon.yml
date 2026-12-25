@@ -1,7 +1,7 @@
 name: Camera Vision add-on validation
 on:
   push:
-    branches: [camera-vision-addon]
+    branches: [camera-vision-addon, camera-vision-0.2.1-test]
     paths:
       - 'camera-vision-addon/**'
       - '.github/workflows/camera-vision-addon.yml'
