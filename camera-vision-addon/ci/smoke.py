@@ -44,26 +44,46 @@ with tempfile.TemporaryDirectory() as tmp:
         wait("the assistant is answered:")
         wait("would then listen for 60 seconds")
         assert not server.captures, "Opening preview must not analyze"
+        send("assistant continue_camera")
+        wait("the assistant is answered:")
+        wait("would then listen for 60 seconds")
+        assert not server.captures, "Continuing preview must not analyze"
+        send("voice listening")
+        send("voice thinking")
+        time.sleep(.2)
         send('assistant inspect {"question":"What is in this synthetic picture?"}')
         wait("Mock analysis OK")
         wait("would then listen for 60 seconds")
         assert [len(x) for x in server.captures]==[1]
+        send('assistant inspect {"question":"What is in this synthetic picture?"}')
+        wait("Mock analysis OK")
+        wait("would then listen for 60 seconds")
+        assert len(server.captures)==1, "A duplicate tool call must reuse the answer"
+        send("voice replying")
+        send("voice idle")
+        send("voice listening")
+        send("voice thinking")
+        time.sleep(.2)
+        send('assistant inspect {"question":"What is in this synthetic picture?"}')
+        wait("Mock analysis OK")
+        wait("would then listen for 60 seconds")
+        assert len(server.captures)==2, "Same question in a new turn must capture again"
         send('assistant switch_camera {"camera":"Garden"}')
         wait("shows the camera Garden")
         wait("the assistant is answered:")
         wait("would then listen for 60 seconds")
-        assert len(server.captures)==1
+        assert len(server.captures)==2
         send('assistant compare {"question":"Compare the synthetic views"}')
         wait("Mock analysis OK")
         wait("would then listen for 60 seconds")
-        assert [len(x) for x in server.captures]==[1,2]
-        assert server.captures[1][0]==server.captures[0][0] and server.captures[1][0]!=server.captures[1][1]
+        assert [len(x) for x in server.captures]==[1,1,2]
+        assert server.captures[2][0]==server.captures[1][0] and server.captures[2][0]!=server.captures[2][1]
         send("camera close")
         wait("the camera view is closed: closed")
         send('assistant compare {"question":"Compare again"}')
         line=wait("assistant compare:")
         assert "previous" in line or "vorheriges" in line, line
-        assert len(server.captures)==2
+        assert len(server.captures)==3
         send('assistant open_camera {"camera":"Front door"}')
         wait("shows the camera Front door")
         wait("the assistant is answered:")
